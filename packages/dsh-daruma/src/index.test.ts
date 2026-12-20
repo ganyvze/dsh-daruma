@@ -1,14 +1,12 @@
 /**
- * Plugin-level regression for the failover swap.
+ * Plugin-level regression for the DSH 0.3 model-selection contract.
  *
- * The production failure this covers (2026-09-11): a session on
- * `deepseek-official/deepseek-v4-flash` with `reasoningEffort: "high"` hit
- * `CONTEXT_WINDOW_EXCEEDED`, daruma armed a failover target whose route
- * advertises no reasoning capability, and the swapped request was refused by
- * DSH's pre-dispatch validation (`UNSUPPORTED_REASONING_EFFORT`) — a refusal
- * raised outside `agent/request-error`, so the turn died and the failover
- * channel never dispatched. These tests drive the real plugin hooks, so the
- * arms of the waterfall that matter (arming, swapping, logging) stay covered.
+ * DSH 0.3 fixed each step's model at step preparation and rejects a request
+ * proposing another route, so a mid-flight channel swap is no longer
+ * expressible. Daruma records the switch durably at the failure boundary via
+ * `agent.model.select()`: the failing step ends, and the next turn continues
+ * on the healthy channel. These tests drive the real plugin hooks to pin that
+ * behavior: the recorded selection, the terminal action, and the audit log.
  */
 
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -56,7 +54,7 @@ const dirs: string[] = []
 function harness(options: {
   readonly efforts?: readonly string[] | undefined
   readonly throws?: boolean
-  /** Override the budget of 1, so counted-failure paths can be exercised. */
+  /** Override the budget of 3, so counted-failure paths can be exercised. */
   readonly failureBudget?: number
 }): Harness {
   const logs: string[] = []
@@ -105,84 +103,131 @@ function harness(options: {
   }
 }
 
-function agentStub(): Agent {
-  return { id: AGENT_ID, session: { append: vi.fn() } } as unknown as Agent
+interface AgentStub extends Agent {
+  model: { select: (selection: unknown) => void }
+  session: { append: ReturnType<typeof vi.fn> }
 }
 
-/** Take one request on the base channel, then trip it into a failover. */
-async function armFailover(h: Harness, agent: Agent): Promise<void> {
-  await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
-  const action = await h.fire(
-    'agent/request-error',
-    {
-      agent,
-      failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'too long' },
-      turn: 26,
-      step: 1,
-      provider: BASE.provider,
-    },
-    async () => undefined,
-  )
-  expect(action).toEqual({ kind: 'retry' })
-  expect(agent.session.append).not.toHaveBeenCalled()
+function agentStub(): AgentStub {
+  return {
+    id: AGENT_ID,
+    model: { select: vi.fn() },
+    session: { append: vi.fn() },
+  } as unknown as AgentStub
 }
+
+/** The step's selection, as `agent/pre-step` captures it. */
+const SELECTION = { provider: BASE.provider, model: BASE.model, reasoningEffort: ReasoningEffortId('high') }
 
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
 
-describe('dsh-daruma failover swap', () => {
-  it('drops an effort the failover target cannot take, so the retried request can dispatch', async () => {
+describe('dsh-daruma durable switch', () => {
+  it('records the failover selection at the failure boundary and ends the step', async () => {
     const h = harness({ efforts: undefined })
     const agent = agentStub()
-    await armFailover(h, agent)
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
 
-    const swapped = (await h.fire('agent/request', { agent }, async () => ({ ...BASE }))) as LlmCallConfig
+    const action = await h.fire(
+      'agent/request-error',
+      {
+        agent,
+        failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'too long' },
+        turn: 26,
+        step: 1,
+        provider: BASE.provider,
+      },
+      async () => undefined,
+    )
 
-    expect(swapped.provider).toBe('mt')
-    expect(swapped.model).toBe('glm-5.2')
-    expect(swapped.maxTokens).toBe(256_000)
-    expect('reasoningEffort' in swapped).toBe(false)
-    expect(h.logs.some((line) => line.includes('does not accept reasoning effort "high"'))).toBe(true)
+    // Terminal for this step: the step's model is fixed, so retrying the
+    // tripped channel would burn the budget that motivated the switch.
+    expect(action).toBeUndefined()
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2' })
+    expect(h.logs.some((line) => line.includes('next turn continues on the new channel'))).toBe(true)
   })
 
-  it('keeps an effort the failover target advertises', async () => {
+  it('carries an effort the failover target advertises', async () => {
     const h = harness({ efforts: ['off', 'low', 'high'] })
     const agent = agentStub()
-    await armFailover(h, agent)
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
+    await h.fire(
+      'agent/request-error',
+      { agent, failure: { code: 'QUOTA', status: 402, message: 'no quota' }, turn: 1, step: 1, provider: BASE.provider },
+      async () => undefined,
+    )
 
-    const swapped = (await h.fire('agent/request', { agent }, async () => ({ ...BASE }))) as LlmCallConfig
-
-    expect(swapped).toMatchObject({ provider: 'mt', model: 'glm-5.2', reasoningEffort: 'high' })
-    expect(h.logs.some((line) => line.includes('does not accept reasoning effort'))).toBe(false)
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2', reasoningEffort: 'high' })
   })
 
   it('drops the effort when the target capability cannot be resolved', async () => {
     const h = harness({ throws: true })
     const agent = agentStub()
-    await armFailover(h, agent)
-
-    const swapped = (await h.fire('agent/request', { agent }, async () => ({ ...BASE }))) as LlmCallConfig
-
-    expect('reasoningEffort' in swapped).toBe(false)
-    expect(h.logs.some((line) => line.includes('could not resolve reasoning efforts'))).toBe(true)
-  })
-
-  it('passes a request without an effort through the swap untouched', async () => {
-    const h = harness({ efforts: undefined })
-    const agent = agentStub()
-    const noEffort: LlmCallConfig = { provider: BASE.provider, model: BASE.model, maxTokens: BASE.maxTokens }
-    await h.fire('agent/request', { agent }, async () => ({ ...noEffort }))
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
     await h.fire(
       'agent/request-error',
-      { agent, failure: { code: 'RATE_LIMIT', status: 429, message: 'slow down' }, turn: 1, step: 1, provider: noEffort.provider },
+      { agent, failure: { code: 'QUOTA', status: 402, message: 'no quota' }, turn: 1, step: 1, provider: BASE.provider },
       async () => undefined,
     )
 
-    const swapped = (await h.fire('agent/request', { agent }, async () => ({ ...noEffort }))) as LlmCallConfig
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2' })
+  })
 
-    expect(swapped).toEqual({ ...noEffort, provider: 'mt', model: 'glm-5.2' })
-    expect(h.logs.some((line) => line.includes('reasoning effort'))).toBe(false)
+  it('records a target selection without an effort when none was requested', async () => {
+    const h = harness({ efforts: undefined })
+    const agent = agentStub()
+    const noEffortSelection = { provider: BASE.provider, model: BASE.model }
+    await h.fire('agent/pre-step', { agent, modelSelection: noEffortSelection }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
+    await h.fire(
+      'agent/request-error',
+      { agent, failure: { code: 'QUOTA', status: 402, message: 'no quota' }, turn: 1, step: 1, provider: BASE.provider },
+      async () => undefined,
+    )
+
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2' })
+  })
+
+  it('writes the escalation into the JSONL audit log', async () => {
+    const h = harness({ failureBudget: 3 })
+    const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
+    await h.fire(
+      'agent/request-error',
+      {
+        agent,
+        failure: { code: 'RATE_LIMIT', status: 429, message: 'slow down' },
+        retryPolicy: {
+          mode: 'normal',
+          maxRetries: 5,
+          retryableCodes: ['RATE_LIMIT'],
+          initialDelayMs: 500,
+          maxDelayMs: 10_000,
+          jitterRatio: 0.1,
+        },
+        turn: 1,
+        step: 1,
+        provider: BASE.provider,
+      },
+      async () => undefined,
+    )
+
+    const lines = readFileSync(join(h.dir, 'failover-log.jsonl'), 'utf8').trim().split('\n')
+    const failover = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((record) => record.kind === 'failover')
+    expect(failover).toMatchObject({
+      from: 'deepseek-official::deepseek-v4-flash',
+      to: 'mt::glm-5.2',
+      reason: 'RATE_LIMIT',
+      retryExhausted: true,
+      failoverCount: 1,
+    })
   })
 })
 
@@ -222,18 +267,17 @@ describe('dsh-daruma retry-exhaustion escalation', () => {
   }
 
   it('fails over on the first failure once the retry budget is spent', async () => {
-    const h = harness({ failureBudget: 3 })
+    const h = harness({ failureBudget: 3, efforts: ['off', 'low', 'high'] })
     const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
     await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
 
     const action = await h.fire('agent/request-error', failure(agent, SPENT), async () => undefined)
-    expect(action).toEqual({ kind: 'retry' })
+    expect(action).toBeUndefined()
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2', reasoningEffort: 'high' })
 
-    const swapped = (await h.fire('agent/request', { agent }, async () => ({ ...BASE }))) as LlmCallConfig
-    expect(swapped).toMatchObject({ provider: 'mt', model: 'glm-5.2' })
-
-    // A post-hoc auditor must be able to tell an escalated switch from a counted
-    // one, so the decision carries the escalation into the JSONL log.
+    // A post-hoc auditor must be able to tell an escalated switch from a
+    // counted one, so the decision carries the escalation into the JSONL log.
     const lines = readFileSync(join(h.dir, 'failover-log.jsonl'), 'utf8').trim().split('\n')
     const failover = lines
       .map((line) => JSON.parse(line) as Record<string, unknown>)
@@ -248,27 +292,29 @@ describe('dsh-daruma retry-exhaustion escalation', () => {
   })
 
   it('still needs three failing turns when no retry budget was spent', async () => {
-    const h = harness({ failureBudget: 3 })
+    const h = harness({ failureBudget: 3, efforts: ['off', 'low', 'high'] })
     const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
     await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
 
     // No retryPolicy in the payload: nothing retried it, so it is one unit each.
     expect(await h.fire('agent/request-error', failure(agent), async () => undefined)).toBeUndefined()
     expect(await h.fire('agent/request-error', failure(agent), async () => undefined)).toBeUndefined()
-    expect(await h.fire('agent/request-error', failure(agent), async () => undefined))
-      .toEqual({ kind: 'retry' })
+    // Third failure trips the circuit: the switch is recorded durably.
+    const third = await h.fire('agent/request-error', failure(agent), async () => undefined)
+    expect(third).toBeUndefined()
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2', reasoningEffort: 'high' })
   })
 
   it('does not read `always` mode as a spent budget', async () => {
-    const h = harness({ failureBudget: 3 })
+    const h = harness({ failureBudget: 3, efforts: ['off', 'low', 'high'] })
     const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
     await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
 
-    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined))
-      .toBeUndefined()
-    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined))
-      .toBeUndefined()
-    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined))
-      .toEqual({ kind: 'retry' })
+    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined)).toBeUndefined()
+    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined)).toBeUndefined()
+    expect(await h.fire('agent/request-error', failure(agent, ALWAYS), async () => undefined)).toBeUndefined()
+    expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2', reasoningEffort: 'high' })
   })
 })

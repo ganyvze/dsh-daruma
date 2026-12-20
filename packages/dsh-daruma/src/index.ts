@@ -1,12 +1,23 @@
 /**
  * dsh-daruma — Daruma resilience plugin for DeepSeek Harness.
  *
- * Mounts the recovery engine on the agent loop's two model-request extension
+ * Mounts the recovery engine on the agent loop's model-request extension
  * points:
  *
- * - `agent/request-error`: observe failures; when a channel trips, arm a
- *   failover target and own recovery by returning `{ kind: 'retry' }`.
- * - `agent/request`: swap the request config onto the armed target.
+ * - `agent/request-error`: observe failures; when a channel trips, pick the
+ *   failover target and switch the session's durable model selection via
+ *   `agent.model.select()`.
+ * - `agent/request`: clears per-attempt failure attribution only (the hook is
+ *   deprecated for config changes; DSH 0.3 fixed each step's model at step
+ *   preparation and rejects a request that proposes another route).
+ *
+ * DSH 0.3 model-selection contract: a step's provider/model is captured when
+ * the step is proposed and cannot change for that step's retries, so a
+ * mid-flight channel swap is no longer expressible. Daruma therefore records
+ * the switch durably at the failure boundary: the failing step ends (the loop
+ * reports the structured error and the agent survives idle), and the NEXT
+ * turn continues on the healthy channel automatically. The in-flight
+ * generation cannot move, but the session never strands on a dead route.
  *
  * It is intentionally downstream of the in-box `dsh-llm-retry`: that plugin
  * owns same-channel retry and delegates here (via `next()`) when it gives up,
@@ -25,14 +36,10 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { RequestErrorAction } from '@deepseek-ai/dsh-agent'
-import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import {
   channelIdOf,
-  channelIdOfConfig,
   isRetryExhausted,
-  toFailoverConfig,
   toFailureSignal,
-  type EffortDisposition,
 } from './mapping.ts'
 import { resolveConfig, type PluginConfig } from './config.ts'
 import { RecoveryEngine } from './engine.ts'
@@ -43,10 +50,27 @@ import { mountStatus } from './status.ts'
 import { FileChainStore, toChannels } from './chain.ts'
 import { mountRpc } from './rpc.ts'
 import { modelId, type Channel, type ChannelId } from 'daruma-core'
+import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { mountWithWebTransport } from './host-mount.ts'
 
 export const name = 'dsh-daruma'
 export const inject = ['agents', 'settings', 'llm'] as const
+
+/**
+ * The agent surface daruma switches: DSH 0.3's `Agent.model` (durable model
+ * selection). The workspace's type copy predates it, so the surface is
+ * structural — the running host supplies the real one.
+ */
+interface SwitchableAgent {
+  readonly id: string
+  model: { select(selection: { provider: string; model: string; reasoningEffort?: string }): void }
+}
+
+/** The pre-step payload's step-captured selection (DSH 0.3; older payloads omit it). */
+interface PreStepPayload {
+  agent: SwitchableAgent
+  modelSelection?: { provider: string; model: string; reasoningEffort?: string }
+}
 
 export type { DarumaFailoverEvent, DarumaGiveUpEvent }
 
@@ -54,34 +78,6 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     'daruma/failover': DarumaFailoverEvent
     'daruma/give-up': DarumaGiveUpEvent
-  }
-}
-
-/**
- * Record what the failover target did with the caller's reasoning effort.
- *
- * A dropped effort is a real change to the request (the target runs at its own
- * default level instead of the user's), so it has to be visible in the server
- * log rather than folded silently into the channel-switch line. `none-requested`
- * and `kept` are the ordinary cases and stay quiet.
- */
-function logEffortDisposition(ctx: Context, target: Channel, effort: EffortDisposition): void {
-  switch (effort.kind) {
-    case 'none-requested':
-    case 'kept':
-      return
-    case 'dropped-unsupported':
-      ctx.logger.warn(
-        `dsh-daruma: ${target.id} does not accept reasoning effort "${effort.effort}" `
-        + `(advertised: ${effort.accepted.length > 0 ? effort.accepted.join(', ') : 'none'}); `
-        + 'dropping it for the failover request so it can dispatch',
-      )
-      return
-    case 'dropped-unverifiable':
-      ctx.logger.warn(
-        `dsh-daruma: could not resolve reasoning efforts for ${target.id}; `
-        + `dropping "${effort.effort}" so the failover request can dispatch`,
-      )
   }
 }
 
@@ -122,10 +118,10 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     giveUpBudget: config.giveUpBudget,
   })
 
-  // Per-agent channel currently in use (tracked from the last request).
+  // Per-agent channel currently in use (tracked from the step selection).
   const currentChannel = new Map<string, ChannelId>()
-  // Per-agent failover target armed on the previous failed request.
-  const pending = new Map<string, Channel>()
+  // Per-agent selection of the step in flight, for the failover's effort.
+  const lastSelection = new Map<string, { provider: string; model: string; reasoningEffort?: string }>()
   // Agents whose latest request-attempt failed and has not been followed by a
   // fresh request yet. `agent/pre-step` infers "the last request succeeded"
   // only when the agent is absent here (see onSuccess wiring below).
@@ -138,23 +134,38 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     return { id: channelIdOf(backup.provider, backup.model), provider: backup.provider, model: modelId(backup.model) }
   }
 
-  ctx.on('agent/request', async (payload, next) => {
-    // A new request attempt supersedes any recorded failure attribution.
-    failedSinceRequest.delete(payload.agent.id)
-    const current: LlmCallConfig = await next()
-    const armed = pending.get(payload.agent.id)
-    if (armed) {
-      pending.delete(payload.agent.id)
-      const { config: swapped, effort } = await toFailoverConfig(current, armed, ctx.llm)
-      currentChannel.set(payload.agent.id, channelIdOfConfig(swapped))
-      ctx.logger.warn(
-        `dsh-daruma: switching ${current.provider}/${current.model} -> ${swapped.provider}/${swapped.model}`,
-      )
-      logEffortDisposition(ctx, armed, effort)
-      return swapped
+  /**
+   * The selection to switch to: the target route, carrying the caller's
+   * reasoning effort only when the target advertises it. An effort the target
+   * cannot take is dropped (the target then applies its own default) —
+   * carrying it would fail the loop's capability validation before dispatch.
+   * @param agentId - the agent whose effort to carry.
+   * @param target - the recovery-chosen channel.
+   */
+  const targetSelection = async (
+    agentId: string,
+    target: Channel,
+  ): Promise<{ provider: string; model: string; reasoningEffort?: string }> => {
+    const requested = lastSelection.get(agentId)?.reasoningEffort
+    if (requested === undefined) return { provider: target.provider, model: target.model }
+    try {
+      const info: LlmResolvedModelInfo = await ctx.llm.resolveModelInfo(target.provider, target.model)
+      const accepted = (info.reasoning?.efforts ?? []).map((effort) => effort.id) as readonly string[]
+      return accepted.includes(requested)
+        ? { provider: target.provider, model: target.model, reasoningEffort: requested }
+        : { provider: target.provider, model: target.model }
+    } catch {
+      return { provider: target.provider, model: target.model }
     }
-    currentChannel.set(payload.agent.id, channelIdOfConfig(current))
-    return current
+  }
+
+  // The hook is deprecated for config changes (DSH 0.3 fixed each step's
+  // model at step preparation and rejects a request proposing another route),
+  // but it is still the per-attempt boundary: a fresh attempt supersedes any
+  // recorded failure attribution. It touches nothing else.
+  ctx.on('agent/request', async (payload, next) => {
+    failedSinceRequest.delete(payload.agent.id)
+    return next()
   })
 
   ctx.on('agent/request-error', async (payload, next): Promise<RequestErrorAction> => {
@@ -172,14 +183,13 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     const plan = engine.onFailure(signal, backupChannel(), payload.agent.id)
 
     if (plan.verdict.kind === 'FAILOVER') {
-      pending.set(payload.agent.id, plan.verdict.target)
-      const at = Date.now()
+      const target = plan.verdict.target
       failoverLog.append({
         kind: 'failover',
-        t: at,
+        t: Date.now(),
         agentId: payload.agent.id,
         from: channel,
-        to: plan.verdict.target.id,
+        to: target.id,
         reason: signal.code,
         status: payload.failure.status,
         // Audit trail for *why now*: an escalated switch is not a counted one.
@@ -189,10 +199,25 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
         failoverCount: plan.failoverCount,
         giveUpBudget: engine.giveUpBudget,
       })
-      ctx.logger.warn(
-        `dsh-daruma: failover ${channel} -> ${plan.verdict.target.id} (${signal.code}) agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}`,
-      )
-      return { kind: 'retry' }
+      // DSH 0.3: the step's model is fixed, so the switch is recorded
+      // durably and takes effect on the next step/turn. The current step
+      // ends here (no retry on the tripped channel); the agent survives
+      // and the next turn continues on the healthy channel.
+      try {
+        const selection = await targetSelection(payload.agent.id, target)
+        ;(payload.agent as unknown as SwitchableAgent).model.select(selection)
+        currentChannel.set(payload.agent.id, target.id)
+        ctx.logger.warn(
+          `dsh-daruma: failover ${channel} -> ${target.id} (${signal.code}) agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}; next turn continues on the new channel`,
+        )
+      } catch (error) {
+        ctx.logger.warn(
+          `dsh-daruma: failover ${channel} -> ${target.id} recorded but the selection switch failed: ${String(error)}`,
+        )
+      }
+      // Terminal for this step: retrying the tripped channel would burn the
+      // budget that motivated the switch.
+      return undefined
     }
 
     if (plan.verdict.kind === 'GIVE_UP') {
@@ -237,7 +262,19 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
-      recordInferredSuccess(payload.agent.id)
+      const step = payload as unknown as PreStepPayload
+      recordInferredSuccess(step.agent.id)
+      // The step's selection is fixed here; remember it so a failover can
+      // carry the caller's reasoning effort onto the target route.
+      const selection = step.modelSelection
+      if (selection !== undefined) {
+        lastSelection.set(step.agent.id, {
+          provider: selection.provider,
+          model: selection.model,
+          ...selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort },
+        })
+        currentChannel.set(step.agent.id, channelIdOf(selection.provider, selection.model))
+      }
     } catch (error) {
       ctx.logger.warn(`dsh-daruma: success recording failed: ${String(error)}`)
     }
@@ -254,7 +291,7 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     currentChannel.delete(agent.id)
-    pending.delete(agent.id)
+    lastSelection.delete(agent.id)
     failedSinceRequest.delete(agent.id)
     engine.clearScope(agent.id)
   })
