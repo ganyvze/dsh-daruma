@@ -15,8 +15,20 @@ import {
 import type { CandidateView, DarumaApi, StatusView } from './api.ts'
 import { useLiveStatus } from './live-status.ts'
 import { ChainEditor } from './ChainEditor.tsx'
+import { DarumaDropdown } from './ui.tsx'
 
 type Translate = (key: string) => string
+
+/** DSH-token styling for the free-text provider input (see ui.tsx). */
+const fieldStyle: React.CSSProperties = {
+  padding: '6px 10px',
+  fontSize: 13,
+  borderRadius: 6,
+  border: '0.5px solid var(--dsw-alias-border-l3, rgba(0,0,0,0.12))',
+  background: 'transparent',
+  color: 'inherit',
+  outline: 'none',
+}
 
 function deriveProvider(status: StatusView | null): string {
   if (status === null) return ''
@@ -39,7 +51,7 @@ const rowStyle: React.CSSProperties = {
   gap: '8px',
 }
 
-const noteStyle: React.CSSProperties = { color: 'var(--dsw-text-tertiary, #999)', fontSize: '12px' }
+const noteStyle: React.CSSProperties = { color: 'var(--dsw-alias-label-tertiary, #999)', fontSize: '12px' }
 
 /** Clamp a long provider/model name so the row never wraps. */
 const backupPillStyle: React.CSSProperties = {
@@ -87,7 +99,7 @@ const CandidateRow = memo(function CandidateRow(props: {
       <span style={{ width: 14, flexShrink: 0 }} />
       <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {candidate.name}
-        <span style={{ color: 'var(--dsw-text-tertiary, #999)' }}> {candidate.model}</span>
+        <span style={{ color: 'var(--dsw-alias-label-tertiary, #999)' }}> {candidate.model}</span>
       </span>
       {isBackup && <Pill active>{t('currentBackupMark')}</Pill>}
       <Button size="sm" variant="ghost" disabled={isBackup || busy} onClick={() => onSetBackup(candidate.model)}>
@@ -205,22 +217,19 @@ export function BackupChannelBody(props: {
 
         <div style={rowStyle}>
           {(status?.providers ?? []).length > 0 ? (
-            <select
+            <DarumaDropdown
               value={provider}
-              disabled={loading}
-              onChange={(event) => setProvider(event.currentTarget.value)}
-              style={{ flex: 1, padding: '4px 8px', fontSize: 13 }}
-            >
-              {status?.providers.map((name) => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
+              options={(status?.providers ?? []).map((name) => ({ value: name, label: name }))}
+              onChange={(value) => setProvider(value)}
+              placeholder={t('providerPlaceholder')}
+              t={t}
+            />
           ) : (
             <input
               value={provider}
               placeholder={t('providerPlaceholder')}
               onChange={(event) => setProvider(event.currentTarget.value)}
-              style={{ flex: 1, padding: '4px 8px', fontSize: 13 }}
+              style={{ ...fieldStyle, flex: 1 }}
             />
           )}
           <Button size="sm" variant="outline" onClick={() => void loadCandidates()} disabled={provider === '' || loading}>
@@ -228,7 +237,7 @@ export function BackupChannelBody(props: {
           </Button>
         </div>
 
-        {error !== null && <div style={{ color: 'var(--dsw-text-danger, #e5484d)' }}>{error}</div>}
+        {error !== null && <div style={{ color: 'var(--dsw-alias-state-error-primary, #e5484d)' }}>{error}</div>}
 
         {candidates !== null && (
           <>
@@ -294,7 +303,7 @@ export function BackupSettings(props: {
   return (
     <>
       <ChainEditor api={api} t={t} status={status} />
-      <hr style={{ border: 'none', borderTop: '1px solid var(--dsw-border-tertiary, #e5e5e5)', margin: '4px 0' }} />
+      <hr style={{ border: 'none', borderTop: '0.5px solid var(--dsw-alias-border-l3, rgba(0,0,0,0.12))', margin: '4px 0' }} />
       <BackupChannelBody api={api} t={t} status={status} />
     </>
   )

@@ -24,10 +24,10 @@ const controlStyle: React.CSSProperties = {
 }
 
 const iconColor: Record<Dot, string> = {
-  done: 'var(--dsw-text-success, #30a46c)',
-  warning: 'var(--dsw-text-warning, #f5a524)',
-  error: 'var(--dsw-text-danger, #e5484d)',
-  ongoing: 'var(--dsw-text-secondary, #888)',
+  done: 'var(--dsw-alias-state-success-primary, #30a46c)',
+  warning: 'var(--dsw-alias-state-warn-primary, #f5a524)',
+  error: 'var(--dsw-alias-state-error-primary, #e5484d)',
+  ongoing: 'var(--dsw-alias-label-secondary, #888)',
 }
 
 /**

@@ -8,9 +8,11 @@
  * without a trace. That is exactly what happened on `0.2` until the dock moved
  * to `StateDot`, an export both generations carry.
  *
- * The mock below mirrors the `0.2` export set (dot and layout primitives only),
- * so re-introducing a generation-specific icon import fails here rather than
- * silently blanking the panel on a real host.
+ * The mock below mirrors the `0.1.x` export set (dot and layout primitives plus
+ * the old sized-icon spellings), so the icon-compat table in `icons.ts` has to
+ * resolve through its fallbacks here rather than silently blanking on a real
+ * host — and a direct generation-specific icon import anywhere else fails
+ * against this strict mock instead.
  */
 
 import { createElement } from 'react'
@@ -22,6 +24,11 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   Modal: (props: { children?: unknown }) => props.children ?? null,
   Pill: (props: { children?: unknown }) => props.children ?? null,
   StateDot: () => null,
+  // The 0.1.x sized-icon spellings; the compat table resolves these.
+  IconCheckOutline16: () => null,
+  IconChevronDownOutline14: () => null,
+  IconPlusOutline16: () => null,
+  IconTrashOutline16: () => null,
 }))
 
 const { StatusDock } = await import('./StatusDock.tsx')
