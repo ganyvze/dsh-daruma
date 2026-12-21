@@ -7,7 +7,7 @@
 
 import { createElement as h } from 'react'
 import { en, zh } from './locales.ts'
-import { createApi } from './api.ts'
+import { createApi, type DarumaApi } from './api.ts'
 import { createAdaptiveRpc } from './adaptive-rpc.ts'
 import { StatusDock } from './StatusDock.tsx'
 import { BackupSettings } from './BackupPanel.tsx'
@@ -34,6 +34,7 @@ interface ClientContext {
     register(meta: Record<string, unknown>, component: () => unknown): unknown
   }
   get(service: string): unknown
+  inject(services: readonly string[], callback: (injected: unknown) => void): unknown
 }
 
 /** Connection handle shape (from @deepseek-ai/dsh-client-connection). */
@@ -93,53 +94,113 @@ function registerFailoverChatNotice(ctx: ClientContext): void {
 }
 
 export const name = 'dsh-daruma'
+// No 'connection' in the fiber inject: this plugin must activate EARLY —
+// before dsh-client-connection provides its service on some hosts — and
+// still work. The slots register at once with a lazy API; the connection
+// arrival (via ctx.inject below) activates the real RPC layer and flushes
+// every waiter, so the UI self-heals without a toggle.
 export const inject = ['slots', 'locale'] as const
 
 export function apply(ctx: ClientContext): void {
-  // Widen the backup-panel dialog: the primitives Modal card is fixed at
-  // min(380px, 100%), which truncates long provider/model names. A global
-  // class (not a CSS module) outranks the module-scoped `.dialog` rule.
-  if (typeof document !== 'undefined') {
-    const tagId = 'daruma-panel-style'
-    if (document.querySelector(`style[data-daruma="${tagId}"]`) === null) {
-      const style = document.createElement('style')
-      style.dataset.daruma = tagId
-      style.textContent = '.daruma-wide-dialog.daruma-wide-dialog { width: min(560px, 100%); }'
-      document.head.appendChild(style)
+  try {
+    // Widen the backup-panel dialog: the primitives Modal card is fixed at
+    // min(380px, 100%), which truncates long provider/model names. A global
+    // class (not a CSS module) outranks the module-scoped `.dialog` rule.
+    if (typeof document !== 'undefined') {
+      const tagId = 'daruma-panel-style'
+      if (document.querySelector(`style[data-daruma="${tagId}"]`) === null) {
+        const style = document.createElement('style')
+        style.dataset.daruma = tagId
+        style.textContent = '.daruma-wide-dialog.daruma-wide-dialog { width: min(560px, 100%); }'
+        document.head.appendChild(style)
+      }
     }
+
+    ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-daruma: dictionaries')
+    const t = ctx.locale.bind(NS)
+
+    // The lazy API: slots register immediately; RPC calls wait for the
+    // connection service and then forward. `subscribe` listeners register
+    // as pending and fire once the connection arrives (so mounted panels
+    // reload without a toggle).
+    let api: DarumaApi | undefined
+    const pendingSubscribers = new Set<() => void>()
+    const ensureApi = (): DarumaApi => {
+      api ??= createApi(createAdaptiveRpc(ctx.get('connection') as ConnectionLike))
+      return api
+    }
+    const lazyApi: DarumaApi = {
+      status: () => Promise.resolve().then(ensureApi).then((a) => a.status()),
+      listCandidates: (provider) => Promise.resolve().then(ensureApi).then((a) => a.listCandidates(provider)),
+      listProvidersModels: () => Promise.resolve().then(ensureApi).then((a) => a.listProvidersModels()),
+      setBackup: async (provider, model) => {
+        const a = await Promise.resolve().then(ensureApi)
+        await a.setBackup(provider, model)
+      },
+      clearBackup: async () => {
+        const a = await Promise.resolve().then(ensureApi)
+        await a.clearBackup()
+      },
+      getChain: () => Promise.resolve().then(ensureApi).then((a) => a.getChain()),
+      setChain: async (channels) => {
+        const a = await Promise.resolve().then(ensureApi)
+        await a.setChain(channels)
+      },
+      subscribe(listener) {
+        pendingSubscribers.add(listener)
+        return () => { pendingSubscribers.delete(listener) }
+      },
+    }
+
+    // Connection arrives (or was already there): activate the real API and
+    // flush every pending subscriber exactly once.
+    let flushed = false
+    const activate = (connectionCtx: unknown): void => {
+      api ??= createApi(createAdaptiveRpc(
+        (connectionCtx as { get(service: string): unknown }).get('connection') as ConnectionLike,
+      ))
+      if (flushed) return
+      flushed = true
+      for (const listener of [...pendingSubscribers]) {
+        try {
+          api.subscribe(listener)
+          listener()
+        } catch {
+          // a throwing subscriber must not block the others
+        }
+      }
+      pendingSubscribers.clear()
+    }
+    try {
+      ctx.inject(['connection'], activate)
+    } catch (error) {
+      console.warn('[dsh-daruma] connection injection failed — client UI stays lazy', error)
+    }
+
+    ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+      name: 'conversation.input.right',
+      id: 'daruma-status',
+      order: 0,
+      inject: () => ({ api: lazyApi, t }),
+    }, () => h(StatusDock, { api: lazyApi, t })))
+
+    // Settings → "daruma management", beside the other plugin sections.
+    // `settings.section` is a list slot: the registrant options carry the
+    // nav identity (`id`/`order`/`label`) and the shell renders the entry
+    // inside the settings content column.
+    ctx.slots.inject('settings.section', () => ctx.slots.register({
+      name: 'settings.section',
+      id: 'dsh-daruma',
+      order: 22,
+      label: () => t('manageSection'),
+      locale: NS,
+      inject: () => ({ api: lazyApi, t }),
+    }, () => h(BackupSettings, { api: lazyApi, t })))
+
+    registerFailoverChatNotice(ctx)
+  } catch (error) {
+    // Fail loudly: a silent apply failure used to disable the whole UI with
+    // no trace (the old "toggle fixes it" symptom).
+    console.error('[dsh-daruma] client apply failed:', error)
   }
-
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-daruma: dictionaries')
-  const t = ctx.locale.bind(NS)
-  const connection = ctx.get('connection') as ConnectionLike | undefined
-  if (connection === undefined) {
-    console.warn('[dsh-daruma] web transport unavailable — client UI disabled')
-    return
-  }
-  const rpc = createAdaptiveRpc(connection)
-  const api = createApi(rpc)
-
-  ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
-    name: 'conversation.input.right',
-    id: 'daruma-status',
-    order: 0,
-    inject: () => ({ api, t }),
-  }, () => h(StatusDock, { api, t })))
-
-  // Settings → "Backup channel", beside the other plugin sections (the IM bot
-  // registers the same way). `settings.section` is a list slot: the registrant
-  // options carry the nav identity (`id`/`order`/`label`) and the shell renders
-  // the entry inside the settings content column. The slot name is the same on
-  // 0.1.5 and 0.2; where a host does not declare it, `slots.inject` never fires
-  // and the composer control above stays the only surface.
-  ctx.slots.inject('settings.section', () => ctx.slots.register({
-    name: 'settings.section',
-    id: 'dsh-daruma',
-    order: 22,
-    label: () => t('manageSection'),
-    locale: NS,
-    inject: () => ({ api, t }),
-  }, () => h(BackupSettings, { api, t })))
-
-  registerFailoverChatNotice(ctx)
 }

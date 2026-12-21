@@ -35,7 +35,12 @@ const { StatusDock } = await import('./StatusDock.tsx')
 const { BackupPanel, BackupSettings } = await import('./BackupPanel.tsx')
 
 const t = (key: string): string => key
-const api = { status: async () => null } as never
+const api = {
+  status: async () => null,
+  listProvidersModels: async () => ({}),
+  getChain: async () => ({ channels: [] }),
+  subscribe: () => () => {},
+} as never
 
 describe('rendering against the 0.2 primitives export set', () => {
   it('renders the composer status control', () => {
