@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { mountWithWebTransport, WEB_TRANSPORT_SERVICE } from './host-mount.ts'
+import { mountWithWebTransport, WEB_SERVER_SERVICE, WEB_TRANSPORT_SERVICE } from './host-mount.ts'
 
 interface Harness {
   readonly host: Context
@@ -44,7 +44,7 @@ describe('mountWithWebTransport', () => {
     let mounts = 0
     mountWithWebTransport(host, () => { mounts++ })
 
-    expect(requested).toEqual([[WEB_TRANSPORT_SERVICE]])
+    expect(requested).toEqual([[WEB_TRANSPORT_SERVICE, WEB_SERVER_SERVICE]])
     expect(pending()).toBe(true)
     // A host that has not provided the services yet mounts nothing — and must
     // not log a capability snapshot that reads as "unsupported".

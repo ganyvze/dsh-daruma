@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LlmRuntime, LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import type { Channel, ChannelId } from 'daruma-core'
 import type { RecoveryEngine } from './engine.ts'
-import { isBrokenRpcHandleError, mountHttpFallback } from './http-transport.ts'
+import { mountHttpFallback } from './http-transport.ts'
 import type { StatusService } from './status.ts'
 import type { FileChainStore } from './chain.ts'
 
@@ -259,13 +259,11 @@ export function mountRpc(ctx: Context, deps: RpcDeps): void {
     const dispose = connection.rpc.handle('/dsh-daruma', dispatch, { authority: 'loopback' })
     ctx.effect(() => dispose, 'dsh-daruma: /dsh-daruma rpc channel')
   } catch (error) {
-    // Known host regression: 0.1.5-alpha.1 … rc.2 dropped `webServer` from the
-    // connection plugin's own inject list while `rpc.handle()` still registers
-    // its route through the service context, so the call throws for every
-    // caller. On exactly that failure, mount the panel through the shared
-    // `/api` Fetch carrier instead (see src/http-transport.ts). Anything else
-    // still fails loudly instead of leaving the panel silently empty.
-    if (isBrokenRpcHandleError(error) && mountHttpFallback(ctx, connection, dispatch)) return
+    // Known host regression (0.1.5 dropped webServer from the connection
+    // plugin's inject list): the /api Fetch-route fallback carries the panel.
+    // Any OTHER registration failure gets the same fallback — a silent dead
+    // end used to leave the panel spinning until the plugin was toggled.
+    if (mountHttpFallback(ctx, connection, dispatch)) return
     ctx.logger.warn(
       `dsh-daruma: /dsh-daruma rpc channel could not be registered (${messageOf(error)}); `
       + 'the status dock and backup picker stay disabled on this host generation',

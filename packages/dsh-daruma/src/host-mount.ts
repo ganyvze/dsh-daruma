@@ -27,6 +27,15 @@ import { detectHostCapabilities, type HostCapabilities } from './host-capabiliti
 /** Host service carrying the browser transport. */
 export const WEB_TRANSPORT_SERVICE = 'connection'
 
+/**
+ * The webServer service: `connection.rpc.handle()` registers its channel
+ * route through the OWNER context's webServer, so the mount must wait for it
+ * too. Boot order can provide `connection` before `webServer`; mounting on
+ * connection alone throws "RPC channels require a WebServer" inside the
+ * registration effect — a silent dead end until the plugin is toggled.
+ */
+export const WEB_SERVER_SERVICE = 'webServer'
+
 /** Structural host shape used by {@link mountWithWebTransport}. */
 export interface HostMountHost {
   readonly logger: { info(message: string): void }
@@ -34,15 +43,16 @@ export interface HostMountHost {
 }
 
 /**
- * Run `mount` once the host provides the web transport, and record the host
- * capability snapshot observed at that moment (never from a pre-injection
- * read, which would misreport an eagerly-late host as unsupported).
+ * Run `mount` once the host provides BOTH the web transport and the web
+ * server, and record the host capability snapshot observed at that moment
+ * (never from a pre-injection read, which would misreport an eagerly-late
+ * host as unsupported).
  */
 export function mountWithWebTransport(
   ctx: HostMountHost,
   mount: (transportCtx: Context) => void,
 ): void {
-  ctx.inject([WEB_TRANSPORT_SERVICE], (transportCtx) => {
+  ctx.inject([WEB_TRANSPORT_SERVICE, WEB_SERVER_SERVICE], (transportCtx) => {
     const capabilities: HostCapabilities = detectHostCapabilities(transportCtx)
     ctx.logger.info(`dsh-daruma: host capabilities ${JSON.stringify(capabilities)}`)
     mount(transportCtx)
