@@ -4,9 +4,12 @@
  * DSH 0.3 fixed each step's model at step preparation and rejects a request
  * proposing another route, so a mid-flight channel swap is no longer
  * expressible. Daruma records the switch durably at the failure boundary via
- * `agent.model.select()`: the failing step ends, and the next turn continues
- * on the healthy channel. These tests drive the real plugin hooks to pin that
- * behavior: the recorded selection, the terminal action, and the audit log.
+ * `agent.model.select()` and queues a continuation that the idle boundary
+ * delivers through `agent.followup()`: the failing step ends, and the next
+ * turn continues the task on the healthy channel without the human. These
+ * tests drive the real plugin hooks to pin that behavior: the recorded
+ * selection, the delivered continuation, the terminal action, and the audit
+ * log.
  */
 
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -105,6 +108,7 @@ function harness(options: {
 
 interface AgentStub extends Agent {
   model: { select: (selection: unknown) => void }
+  followup: (message: unknown) => void
   session: { append: ReturnType<typeof vi.fn> }
 }
 
@@ -112,6 +116,7 @@ function agentStub(): AgentStub {
   return {
     id: AGENT_ID,
     model: { select: vi.fn() },
+    followup: vi.fn(),
     session: { append: vi.fn() },
   } as unknown as AgentStub
 }
@@ -146,7 +151,7 @@ describe('dsh-daruma durable switch', () => {
     // tripped channel would burn the budget that motivated the switch.
     expect(action).toBeUndefined()
     expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2' })
-    expect(h.logs.some((line) => line.includes('next turn continues on the new channel'))).toBe(true)
+    expect(h.logs.some((line) => line.includes('continuation queued for the idle boundary'))).toBe(true)
   })
 
   it('carries an effort the failover target advertises', async () => {
@@ -190,6 +195,51 @@ describe('dsh-daruma durable switch', () => {
     )
 
     expect(agent.model.select).toHaveBeenCalledWith({ provider: 'mt', model: 'glm-5.2' })
+  })
+
+  it('queues a continuation that the idle boundary delivers on the switched channel', async () => {
+    const h = harness({ efforts: ['off', 'low', 'high'] })
+    const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
+    await h.fire(
+      'agent/request-error',
+      { agent, failure: { code: 'QUOTA', status: 402, message: 'no quota' }, turn: 1, step: 1, provider: BASE.provider },
+      async () => undefined,
+    )
+    expect(agent.followup).not.toHaveBeenCalled()
+
+    // The failing turn ends; the agent goes idle; the continuation starts
+    // the next turn on the healthy channel.
+    await h.fire('agent/status', { agent, status: 'idle' }, async () => undefined)
+
+    expect(agent.followup).toHaveBeenCalledOnce()
+    const text = (agent.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]?.text ?? ''
+    expect(text).toContain('daruma')
+    expect(text).toContain('QUOTA')
+    expect(text).toContain('mt/glm-5.2')
+  })
+
+  it('instructs a summary first when the failure was a context overflow', async () => {
+    const h = harness({ efforts: undefined })
+    const agent = agentStub()
+    await h.fire('agent/pre-step', { agent, modelSelection: SELECTION }, async () => undefined)
+    await h.fire('agent/request', { agent }, async () => ({ ...BASE }))
+    await h.fire(
+      'agent/request-error',
+      {
+        agent,
+        failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'too long' },
+        turn: 1,
+        step: 1,
+        provider: BASE.provider,
+      },
+      async () => undefined,
+    )
+    await h.fire('agent/status', { agent, status: 'idle' }, async () => undefined)
+
+    const text = (agent.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]?.text ?? ''
+    expect(text).toContain('summary')
   })
 
   it('writes the escalation into the JSONL audit log', async () => {

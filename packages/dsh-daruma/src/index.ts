@@ -5,19 +5,23 @@
  * points:
  *
  * - `agent/request-error`: observe failures; when a channel trips, pick the
- *   failover target and switch the session's durable model selection via
- *   `agent.model.select()`.
+ *   failover target, switch the session's durable model selection via
+ *   `agent.model.select()`, and queue an automatic continuation so the NEXT
+ *   turn continues the interrupted task on the healthy channel without the
+ *   human intervening.
  * - `agent/request`: clears per-attempt failure attribution only (the hook is
  *   deprecated for config changes; DSH 0.3 fixed each step's model at step
  *   preparation and rejects a request that proposes another route).
  *
  * DSH 0.3 model-selection contract: a step's provider/model is captured when
- * the step is proposed and cannot change for that step's retries, so a
- * mid-flight channel swap is no longer expressible. Daruma therefore records
- * the switch durably at the failure boundary: the failing step ends (the loop
- * reports the structured error and the agent survives idle), and the NEXT
- * turn continues on the healthy channel automatically. The in-flight
- * generation cannot move, but the session never strands on a dead route.
+ * the step is proposed and cannot change for that step's retries, so the
+ * failing step itself cannot move to another channel. Daruma therefore ends
+ * that step, records the switch durably, and — when the agent goes idle —
+ * delivers a continuation message through `agent.followup()`: a new turn
+ * starts on the healthy channel, with the full conversation history intact,
+ * and the continuation text tells the model to pick the work back up (and to
+ * summarize first when the failure was a context overflow). The user sees a
+ * brief interruption and then the task carrying on by itself.
  *
  * It is intentionally downstream of the in-box `dsh-llm-retry`: that plugin
  * owns same-channel retry and delegates here (via `next()`) when it gives up,
@@ -36,6 +40,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   channelIdOf,
   isRetryExhausted,
@@ -58,12 +63,14 @@ export const inject = ['agents', 'settings', 'llm'] as const
 
 /**
  * The agent surface daruma switches: DSH 0.3's `Agent.model` (durable model
- * selection). The workspace's type copy predates it, so the surface is
- * structural — the running host supplies the real one.
+ * selection) and `Agent.followup` (queue + wake a continuation turn). The
+ * workspace's type copy predates both, so the surface is structural — the
+ * running host supplies the real one.
  */
 interface SwitchableAgent {
   readonly id: string
   model: { select(selection: { provider: string; model: string; reasoningEffort?: string }): void }
+  followup(message: UserMessage): void
 }
 
 /** The pre-step payload's step-captured selection (DSH 0.3; older payloads omit it). */
@@ -122,10 +129,35 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
   const currentChannel = new Map<string, ChannelId>()
   // Per-agent selection of the step in flight, for the failover's effort.
   const lastSelection = new Map<string, { provider: string; model: string; reasoningEffort?: string }>()
+  // Continuation messages queued at a failover, delivered when the agent goes
+  // idle (the failing turn has ended; the continuation starts the next one).
+  const continuations = new Map<string, UserMessage>()
   // Agents whose latest request-attempt failed and has not been followed by a
   // fresh request yet. `agent/pre-step` infers "the last request succeeded"
   // only when the agent is absent here (see onSuccess wiring below).
   const failedSinceRequest = new Set<string>()
+
+  /**
+   * The continuation message a failover queues: it names what failed, which
+   * channel took over, and tells the model to pick the work back up on the
+   * new route with the conversation history intact — summarizing first when
+   * the failure was a context overflow, which would fail again otherwise.
+   */
+  function continuationMessage(channel: ChannelId, target: Channel, reason: string): UserMessage {
+    const overflow = reason === 'CONTEXT_WINDOW_EXCEEDED'
+    return createUserMessage({
+      content: [{
+        type: 'text',
+        text:
+          `[daruma] The previous model request on ${channel} failed (${reason}) and the session has switched to ${target.provider}/${target.model}. `
+          + 'Continue the task directly on the new model — the conversation context above is intact and the work already done still counts. '
+          + (overflow
+            ? 'The failure was a context overflow: first write a brief summary of the work completed so far, then continue from it.'
+            : 'Do not restart or re-plan the task; resume it where it left off.'),
+      }],
+      source: { kind: 'user' },
+    })
+  }
 
   /** The user-chosen backup channel, if set and healthy. */
   const backupChannel = (): Channel | undefined => {
@@ -200,15 +232,17 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
         giveUpBudget: engine.giveUpBudget,
       })
       // DSH 0.3: the step's model is fixed, so the switch is recorded
-      // durably and takes effect on the next step/turn. The current step
-      // ends here (no retry on the tripped channel); the agent survives
-      // and the next turn continues on the healthy channel.
+      // durably and takes effect on the next turn. The current step ends
+      // here (no retry on the tripped channel); the agent survives, and
+      // the queued continuation restarts the task on the healthy channel
+      // as soon as the agent goes idle — no human intervention.
       try {
         const selection = await targetSelection(payload.agent.id, target)
         ;(payload.agent as unknown as SwitchableAgent).model.select(selection)
         currentChannel.set(payload.agent.id, target.id)
+        continuations.set(payload.agent.id, continuationMessage(channel, target, signal.code))
         ctx.logger.warn(
-          `dsh-daruma: failover ${channel} -> ${target.id} (${signal.code}) agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}; next turn continues on the new channel`,
+          `dsh-daruma: failover ${channel} -> ${target.id} (${signal.code}) agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}; continuation queued for the idle boundary`,
         )
       } catch (error) {
         ctx.logger.warn(
@@ -289,9 +323,31 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     }
   })
 
+  // The failing turn ends when the request-error listener declines the retry;
+  // the agent then transitions to idle. At that boundary the queued
+  // continuation starts the next turn on the healthy channel — the task
+  // carries on without the human. Never blocks: a delivery failure is
+  // logged and the queue entry dropped.
+  ctx.on('agent/status', (payload) => {
+    const agent = (payload as unknown as { agent?: SwitchableAgent } | undefined)?.agent
+    if (agent === undefined) return
+    const continuation = continuations.get(agent.id)
+    if (continuation === undefined) return
+    continuations.delete(agent.id)
+    try {
+      agent.followup(continuation)
+      ctx.logger.info(
+        `dsh-daruma: continuation delivered to ${agent.id} — the next turn continues on the switched channel`,
+      )
+    } catch (error) {
+      ctx.logger.warn(`dsh-daruma: continuation delivery failed: ${String(error)}`)
+    }
+  })
+
   ctx.on('agent/disposed', ({ agent }) => {
     currentChannel.delete(agent.id)
     lastSelection.delete(agent.id)
+    continuations.delete(agent.id)
     failedSinceRequest.delete(agent.id)
     engine.clearScope(agent.id)
   })
